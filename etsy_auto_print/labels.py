@@ -359,10 +359,21 @@ class Labeler:
         """Drive one order from slip_printed to label_printed."""
         rid = receipt["receipt_id"]
         if self.store.get_label(rid) is None:
+            if getattr(self.config, "purchase_mode", "automatic") == "approval":
+                raise LabelError(
+                    "approval required — postage was not bought. "
+                    "Approve the quoted label on the dashboard or from the notification."
+                )
             self._purchase(receipt)
         self._print(rid)
 
-    def _purchase(self, receipt: dict) -> None:
+    def purchase_approved(self, receipt: dict, expect_amount: str | None = None) -> None:
+        """Buy after the owner approved. Still never buys a second label."""
+        rid = receipt["receipt_id"]
+        if self.store.get_label(rid) is None:
+            self._purchase(receipt, expect_amount=expect_amount)
+
+    def _purchase(self, receipt: dict, expect_amount: str | None = None) -> None:
         rid = receipt["receipt_id"]
         address_to = build_address_to(receipt)
         if address_to["country"] != self.config.ship_from.get("country", "US"):
@@ -410,6 +421,12 @@ class Labeler:
 
         parcel = compute_parcel(receipt, self.config)
         rate = self._rate_for(receipt, address_to, parcel)
+        if expect_amount is not None and str(rate.get("amount") or "") != str(expect_amount):
+            raise LabelError(
+                f"the rate changed from {expect_amount} to {rate.get('amount')} "
+                f"{rate.get('currency', 'USD')} — postage was not bought. "
+                "Confirm the new price."
+            )
         log.info(
             "Order #%s: buying %s %s at %s %s (%.2f oz)%s",
             rid,

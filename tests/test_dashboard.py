@@ -1044,6 +1044,30 @@ def test_an_order_shows_product_weight_plus_the_box(client, app_dir):
     assert "28 product + 3 box" in text
 
 
+def test_awaiting_approval_shows_approve_and_reject(client, app_dir):
+    from etsy_auto_print.store import Store
+
+    store = Store(app_dir / "orders.db")
+    store.register({
+        "receipt_id": 77,
+        "name": "Alex Buyer",
+        "transactions": [{"sku": "MUG-1", "quantity": 1, "title": "Mug"}],
+    })
+    store.transition(77, "slip_printed", "slip")
+    store.transition(77, "awaiting_approval", "quoted")
+    store.save_approval(
+        77, amount="6.85", currency="USD", provider="USPS",
+        service="Ground Advantage", token_hash="abc",
+        expires_at=9_999_999_999, preset="medium", weight_oz=17,
+    )
+    store.close()
+    text = client.get("/orders").get_data(as_text=True)
+    assert "Awaiting approval" in text
+    assert "Approve" in text
+    assert "Reject" in text
+    assert "6.85" in text
+
+
 def test_orders_weight_uses_the_newest_purchased_label(client, app_dir):
     """A custom label can ship a different quantity than the buyer ordered.
     The Weight column must follow that purchase, not recompute from Etsy."""
