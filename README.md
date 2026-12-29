@@ -228,8 +228,10 @@ empty weight of the one box chosen for the order:
   and that box's empty weight
 
 A box with no max items has no limit, including as the box a smaller one
-steps up into. The Orders tab shows the total for what was actually ordered
-(`31 oz in medium (28 product + 3 box)`).
+steps up into. Before postage is bought, the Orders tab shows the total for
+what was actually ordered (`31 oz in medium (28 product + 3 box)`). After a
+label is bought, that column shows the newest purchased label's weight and
+box, so a custom quantity is what you see.
 
 ### Config settings
 

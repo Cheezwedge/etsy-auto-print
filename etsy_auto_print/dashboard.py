@@ -1156,7 +1156,11 @@ def create_app(config_path: Path, password: str | None = None) -> Flask:
                     "error": r["error"],
                     "ships": ships,
                     "countdown": countdown,
-                    "parcel": _parcel_summary(config, store.get_receipt_json(r["receipt_id"])),
+                    "parcel": _parcel_summary(
+                        config,
+                        store.get_receipt_json(r["receipt_id"]),
+                        store.get_label(r["receipt_id"]),
+                    ),
                     "has_label": store.get_label(r["receipt_id"]) is not None,
                     "can_custom": bool(r["receipt_json"]) and config.labels.enabled,
                     "can_reprint_slip": (
@@ -1730,9 +1734,19 @@ def _row_value(row: dict, candidates) -> str:
     return ""
 
 
-def _parcel_summary(config, receipt: dict | None) -> str:
-    """Label weight for an order: products plus the box that was chosen."""
-    if receipt is None or config is None:
+def _parcel_summary(config, receipt: dict | None, label=None) -> str:
+    """Label weight for an order.
+
+    Before postage is bought this is the plan for the Etsy quantities.
+    After a label exists it is the newest purchased label, so a custom
+    quantity is what the Orders tab shows.
+    """
+    if config is None:
+        return ""
+    purchased = _purchased_parcel_summary(config, label)
+    if purchased:
+        return purchased
+    if receipt is None:
         return ""
     try:
         plan = plan_parcel(receipt, config.labels)
@@ -1745,6 +1759,59 @@ def _parcel_summary(config, receipt: dict | None) -> str:
         f"({format_ounces(plan.item_weight_oz)} product + "
         f"{format_ounces(plan.packaging_oz)} box)"
     )
+
+
+def _num(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _same_dim(left, right) -> bool:
+    a, b = _num(left), _num(right)
+    return a is not None and b is not None and abs(a - b) < 1e-6
+
+
+def _box_for_label(config, label) -> tuple[str, dict] | None:
+    parcels = getattr(config.labels, "parcels", None) or {}
+    for name, box in parcels.items():
+        if (
+            _same_dim(label["length_in"], box.get("length_in"))
+            and _same_dim(label["width_in"], box.get("width_in"))
+            and _same_dim(label["height_in"], box.get("height_in"))
+        ):
+            return name, box
+    return None
+
+
+def _purchased_parcel_summary(config, label) -> str:
+    """Weight and box recorded on the newest purchased label, or ""."""
+    if label is None:
+        return ""
+    weight = _num(label["weight_oz"] if "weight_oz" in label.keys() else None)
+    if weight is None:
+        return ""
+    matched = _box_for_label(config, label)
+    if matched is None:
+        dims = [
+            format_ounces(label[c])
+            for c in ("length_in", "width_in", "height_in")
+            if _num(label[c] if c in label.keys() else None) is not None
+        ]
+        if len(dims) == 3:
+            return f"{format_ounces(weight)} oz ({'x'.join(dims)} in)"
+        return f"{format_ounces(weight)} oz"
+    name, box = matched
+    packaging = _num(box.get("packaging_oz")) or 0.0
+    product = weight - packaging
+    if product >= 0:
+        return (
+            f"{format_ounces(weight)} oz in {name} "
+            f"({format_ounces(product)} product + "
+            f"{format_ounces(packaging)} box)"
+        )
+    return f"{format_ounces(weight)} oz in {name}"
 
 
 def _raw_boxes(labels: dict) -> dict:
