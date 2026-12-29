@@ -166,6 +166,30 @@ postage. **Reprint slip** next to it reprints the packing slip. Success and
 failure show in the banner at the top of the page, and the reprint is
 written into the order's history (`etsy-auto-print show <id>`).
 
+**Custom label** is for shipping a different quantity than the buyer
+ordered — for example they bought one mug and you want to send two. It
+opens a form prefilled with the order's SKUs. You can change quantities,
+add a SKU from the product catalog, and optionally pick a box or type a
+total weight. The form shows the box and label weight using the same rules
+as an automatic label. **Get Shippo rate** asks for the price and still
+buys nothing. Postage is bought only after you tick the confirm box that
+states the cost, then **Buy and print**. That purchase is a new label:
+**Reprint label** then reprints this newest one, and earlier labels stay
+in the order's history. If a label was already bought, you can tick
+**Ask Shippo to refund the previous unused label** — that request is never
+sent unless you tick it. An order still waiting on the print delay can use
+Custom label instead of the automatic one, so postage is not bought twice.
+
+The same flow from the command line quotes first and buys only with
+`--confirm`:
+
+```bash
+etsy-auto-print custom-label 123 STAND-WAL=2
+etsy-auto-print custom-label 123 STAND-WAL=2 --confirm
+etsy-auto-print custom-label 123 STAND-WAL=2 --box medium --weight-oz 22 --confirm
+etsy-auto-print custom-label 123 STAND-WAL=2 --refund-previous --confirm
+```
+
 On a Linux desktop, `./desktop/install-shortcuts.sh YOURUSER@YOURPI` installs
 three launchers: **Etsy Label Dashboard** (connects, starts the dashboard,
 forwards the port, opens the browser), **Etsy Print Pi (SSH)** (a terminal on
@@ -288,6 +312,7 @@ etsy-auto-print mark-shipped --all  # tell Etsy everything printed has shipped
 etsy-auto-print ship-by         # is Etsy's ship-by date readable on your orders?
 etsy-auto-print track 123       # has USPS scanned this parcel yet?
 etsy-auto-print refund 123      # ask for the postage back on an unused label
+etsy-auto-print custom-label 123 SKU=2   # quote a custom quantity; add --confirm to buy
 etsy-auto-print print-label FILE  # print a label bought elsewhere (e.g. Etsy)
 ```
 
@@ -414,8 +439,8 @@ guide in [docs/RASPBERRY_PI.md](docs/RASPBERRY_PI.md).
 
 - Every order lives in a local SQLite database (`orders.db`) with a state
   machine (`new → slip_printed → label_purchased → label_printed → … → done`,
-  or `held`). Each step runs at most once per order — a label can never be
-  purchased twice.
+  or `held`). The automatic pipeline buys postage at most once per order.
+  A second purchase happens only when you confirm a custom label.
 - A purchase *attempt* is recorded before money moves. If the process crashes
   between charging Shippo and recording the result, the order is held with
   instructions to check the Shippo dashboard — never silently re-bought

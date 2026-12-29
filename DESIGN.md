@@ -123,6 +123,14 @@ without opening ports).
   refunds unused USPS labels on its own, the request must land within 90 days,
   and it is rejected once the carrier scans the parcel — so a refund is a
   judgement call about a specific parcel, not something a poller should make.
+- **Custom labels** — the owner can ship a different quantity than the buyer
+  ordered. The form (or `custom-label`) recomputes box and weight with the
+  same parcel rules, quotes the Shippo rate, and buys NEW postage only after
+  an explicit confirm that states the cost. Reprint still never buys. The
+  newest label is the reprint target; every purchase is kept in history.
+  Refunding the previous unused label is an opt-in checkbox, never automatic.
+  An order still in the print delay can take a custom label instead of the
+  automatic one, so postage is not bought twice.
 - **Traceable charges** ✅ — every purchase carries `metadata = "Etsy order
   #<id>"`, which Shippo echoes onto the transaction and shows against the
   charge. Without it the dashboard is a column of near-identical USPS charges,

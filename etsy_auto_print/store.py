@@ -76,6 +76,28 @@ CREATE TABLE IF NOT EXISTS label_attempts (
     receipt_id INTEGER PRIMARY KEY,
     at         REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS label_history (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_id      INTEGER NOT NULL,
+    object_id       TEXT,
+    carrier         TEXT,
+    service         TEXT,
+    service_token   TEXT,
+    amount          TEXT,
+    currency        TEXT,
+    tracking_number TEXT,
+    tracking_url    TEXT,
+    label_url       TEXT,
+    weight_oz       REAL,
+    length_in       REAL,
+    width_in        REAL,
+    height_in       REAL,
+    is_test         INTEGER NOT NULL DEFAULT 0,
+    created_at      REAL NOT NULL,
+    kind            TEXT NOT NULL DEFAULT 'auto',
+    quantities_json TEXT NOT NULL DEFAULT '',
+    refund_status   TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS listing_stock (
     listing_id INTEGER PRIMARY KEY,
     title      TEXT NOT NULL DEFAULT '',
@@ -146,6 +168,30 @@ class Store:
         """Add columns missing from a database created by an older version."""
         self._add_columns("labels", _LABEL_MIGRATIONS)
         self._add_columns("orders", _ORDER_MIGRATIONS)
+        self._seed_label_history()
+
+    def _seed_label_history(self) -> None:
+        """Copy labels bought before history existed, so reprint and refund
+        still have a record of the original purchase."""
+        self.conn.execute(
+            """
+            INSERT INTO label_history (
+                receipt_id, object_id, carrier, service, service_token, amount,
+                currency, tracking_number, tracking_url, label_url, weight_oz,
+                length_in, width_in, height_in, is_test, created_at, kind
+            )
+            SELECT labels.receipt_id, labels.object_id, labels.carrier, labels.service,
+                   labels.service_token, labels.amount, labels.currency,
+                   labels.tracking_number, labels.tracking_url, labels.label_url,
+                   labels.weight_oz, labels.length_in, labels.width_in, labels.height_in,
+                   labels.is_test, labels.created_at, 'auto'
+            FROM labels
+            WHERE NOT EXISTS (
+                SELECT 1 FROM label_history
+                WHERE label_history.receipt_id = labels.receipt_id
+            )
+            """
+        )
 
     def _add_columns(self, table: str, columns: dict) -> None:
         have = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -394,20 +440,36 @@ class Store:
         self.conn.commit()
 
     def save_label(self, receipt_id: int, **fields) -> None:
-        unknown = set(fields) - set(_LABEL_COLUMNS) - {"is_test"}
+        extra = {"is_test", "kind", "quantities_json"}
+        unknown = set(fields) - set(_LABEL_COLUMNS) - extra
         if unknown:
             raise TypeError(f"save_label got unknown field(s): {', '.join(sorted(unknown))}")
+        created_at = time.time()
         columns = ("receipt_id", *_LABEL_COLUMNS, "is_test", "created_at")
         values = (
             receipt_id,
             *(fields.get(c, None if c in _LABEL_NUMERIC else "") for c in _LABEL_COLUMNS),
             int(fields.get("is_test", False)),
-            time.time(),
+            created_at,
         )
         placeholders = ", ".join("?" * len(columns))
         self.conn.execute(
             f"INSERT OR REPLACE INTO labels ({', '.join(columns)}) VALUES ({placeholders})",
             values,
+        )
+        history_columns = (
+            "receipt_id", *_LABEL_COLUMNS, "is_test", "created_at", "kind", "quantities_json"
+        )
+        history_values = (
+            *values,
+            fields.get("kind") or "auto",
+            fields.get("quantities_json") or "",
+        )
+        history_placeholders = ", ".join("?" * len(history_columns))
+        self.conn.execute(
+            f"INSERT INTO label_history ({', '.join(history_columns)}) "
+            f"VALUES ({history_placeholders})",
+            history_values,
         )
         self.conn.commit()
 
@@ -415,6 +477,23 @@ class Store:
         return self.conn.execute(
             "SELECT * FROM labels WHERE receipt_id = ?", (receipt_id,)
         ).fetchone()
+
+    def label_history(self, receipt_id: int) -> list[sqlite3.Row]:
+        """Every label bought for this order, oldest first. The current
+        reprint target is the last row that was saved onto `labels`."""
+        return self.conn.execute(
+            "SELECT * FROM label_history WHERE receipt_id = ? ORDER BY id",
+            (receipt_id,),
+        ).fetchall()
+
+    def mark_label_refund(self, object_id: str, status: str) -> None:
+        if not object_id:
+            return
+        self.conn.execute(
+            "UPDATE label_history SET refund_status = ? WHERE object_id = ?",
+            (status, object_id),
+        )
+        self.conn.commit()
 
     def latest_label(self) -> sqlite3.Row | None:
         """The label most recently purchased, or printed again since then.

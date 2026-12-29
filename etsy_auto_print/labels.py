@@ -85,10 +85,19 @@ class ParcelPlan:
     height_in: float
     packaging_oz: float
     item_weight_oz: float
+    # When set, this is the weight sent to Shippo instead of items + box.
+    # The computed figures stay on the plan so the form can still show them.
+    weight_override_oz: float | None = None
+
+    @property
+    def computed_oz(self) -> float:
+        return self.packaging_oz + self.item_weight_oz
 
     @property
     def total_oz(self) -> float:
-        return self.packaging_oz + self.item_weight_oz
+        if self.weight_override_oz is not None:
+            return self.weight_override_oz
+        return self.computed_oz
 
     def as_shippo(self) -> dict:
         return {
@@ -101,7 +110,13 @@ class ParcelPlan:
         }
 
 
-def plan_parcel(receipt: dict, label_config) -> ParcelPlan:
+def plan_parcel(
+    receipt: dict,
+    label_config,
+    *,
+    box_override: str | None = None,
+    weight_override_oz: float | None = None,
+) -> ParcelPlan:
     """One box per order. Each item is mapped to a parcel preset (by SKU, or
     the shop's default/only preset); if an order mixes items that map to
     different presets, everything ships in the single largest one by volume.
@@ -116,6 +131,10 @@ def plan_parcel(receipt: dict, label_config) -> ParcelPlan:
     The empty weight added is always the box that was actually chosen,
     including after a step-up or a mixed-order promotion — not the box the
     first SKU mapped to.
+
+    ``box_override`` is a custom-label choice: that box is used as named,
+    with no automatic step-up. ``weight_override_oz`` replaces the computed
+    total sent to Shippo; the item and box weights are still calculated.
     """
     transactions = receipt.get("transactions", [])
     presets_used: set[str] = set()
@@ -141,33 +160,50 @@ def plan_parcel(receipt: dict, label_config) -> ParcelPlan:
             )
         item_weight_total += weight * qty
 
-    if presets_used:
-        chosen = max(presets_used, key=lambda n: _volume(label_config.parcels[n]))
-    else:
-        chosen = label_config.default_parcel or next(iter(label_config.parcels))
-    box = label_config.parcels[chosen]
-
-    max_items = box.get("max_items")
-    if max_items is not None and item_count > max_items:
-        bigger = [
-            (n, b) for n, b in label_config.parcels.items()
-            if _volume(b) > _volume(box) and _holds(b, item_count)
-        ]
-        if not bigger:
+    if box_override:
+        if box_override not in label_config.parcels:
             raise LabelError(
-                f"order has {item_count} items but the {chosen!r} box holds "
-                f"max_items = {max_items}, and no larger box is configured that "
-                f"holds {item_count} — pack it manually, add a bigger "
-                f"[labels.parcels.<name>], or raise max_items if they do fit"
+                f"unknown box {box_override!r} — pick one of: "
+                f"{', '.join(sorted(label_config.parcels))}"
             )
-        # Smallest box that actually holds the order: stepping straight to the
-        # largest would overpay on dimensional weight for a two-pack.
-        outgrown, chosen = chosen, min(bigger, key=lambda nb: _volume(nb[1]))[0]
+        chosen = box_override
         box = label_config.parcels[chosen]
-        log.info(
-            "Order has %d items, more than the %r box holds (%d) — using %r",
-            item_count, outgrown, max_items, chosen,
-        )
+    else:
+        if presets_used:
+            chosen = max(presets_used, key=lambda n: _volume(label_config.parcels[n]))
+        else:
+            chosen = label_config.default_parcel or next(iter(label_config.parcels))
+        box = label_config.parcels[chosen]
+
+        max_items = box.get("max_items")
+        if max_items is not None and item_count > max_items:
+            bigger = [
+                (n, b) for n, b in label_config.parcels.items()
+                if _volume(b) > _volume(box) and _holds(b, item_count)
+            ]
+            if not bigger:
+                raise LabelError(
+                    f"order has {item_count} items but the {chosen!r} box holds "
+                    f"max_items = {max_items}, and no larger box is configured that "
+                    f"holds {item_count} — pack it manually, add a bigger "
+                    f"[labels.parcels.<name>], or raise max_items if they do fit"
+                )
+            # Smallest box that actually holds the order: stepping straight to the
+            # largest would overpay on dimensional weight for a two-pack.
+            outgrown, chosen = chosen, min(bigger, key=lambda nb: _volume(nb[1]))[0]
+            box = label_config.parcels[chosen]
+            log.info(
+                "Order has %d items, more than the %r box holds (%d) — using %r",
+                item_count, outgrown, max_items, chosen,
+            )
+
+    if weight_override_oz is not None:
+        try:
+            weight_override_oz = float(weight_override_oz)
+        except (TypeError, ValueError) as exc:
+            raise LabelError("weight override must be a number of ounces") from exc
+        if weight_override_oz <= 0:
+            raise LabelError("weight override must be greater than 0 oz")
 
     return ParcelPlan(
         preset=chosen,
@@ -176,13 +212,25 @@ def plan_parcel(receipt: dict, label_config) -> ParcelPlan:
         height_in=box["height_in"],
         packaging_oz=box["packaging_oz"],
         item_weight_oz=item_weight_total,
+        weight_override_oz=weight_override_oz,
     )
 
 
-def compute_parcel(receipt: dict, label_config) -> dict:
+def compute_parcel(
+    receipt: dict,
+    label_config,
+    *,
+    box_override: str | None = None,
+    weight_override_oz: float | None = None,
+) -> dict:
     """The Shippo parcel for this order. See plan_parcel for how the box
     and the weight are chosen."""
-    return plan_parcel(receipt, label_config).as_shippo()
+    return plan_parcel(
+        receipt,
+        label_config,
+        box_override=box_override,
+        weight_override_oz=weight_override_oz,
+    ).as_shippo()
 
 
 def format_ounces(ounces: float) -> str:
@@ -259,6 +307,11 @@ def label_metadata(receipt_id: int) -> str:
     search finds it.
     """
     return f"Etsy order #{receipt_id}"
+
+
+def custom_label_metadata(receipt_id: int) -> str:
+    """Shippo tag for a custom (possibly replacement) label on an order."""
+    return f"Etsy order #{receipt_id} custom"
 
 
 def pick_rate(
@@ -356,12 +409,7 @@ class Labeler:
                 )
 
         parcel = compute_parcel(receipt, self.config)
-        service = required_service(receipt, self.config)
-        try:
-            shipment = self.client.create_shipment(self.config.ship_from, address_to, parcel)
-        except ShippoError as exc:
-            raise LabelError(f"shipment creation failed: {exc}") from exc
-        rate = pick_rate(shipment.get("rates", []), self.config.allowed_providers, service)
+        rate = self._rate_for(receipt, address_to, parcel)
         log.info(
             "Order #%s: buying %s %s at %s %s (%.2f oz)%s",
             rid,
@@ -430,6 +478,127 @@ class Labeler:
             f"{rate.get('amount')} {rate.get('currency')}"
             + (" [TEST]" if self.client.is_test else ""),
         )
+
+    def quote_rate(self, receipt: dict, parcel: dict) -> dict:
+        """The rate a purchase would buy. Creates a Shippo shipment; never buys."""
+        address_to = self._checked_address(receipt)
+        return self._rate_for(receipt, address_to, parcel)
+
+    def buy_custom_label(
+        self,
+        receipt: dict,
+        rate: dict,
+        parcel: dict,
+        *,
+        quantities_json: str = "",
+    ) -> None:
+        """Buy a new label for this order, even if one was already purchased.
+
+        The caller must already have confirmed the cost. This method does not
+        ask; it only refuses a leftover purchase attempt, same as auto-buy.
+        """
+        rid = receipt["receipt_id"]
+        replacing = self.store.get_label(rid) is not None
+        if not self.store.claim_label_attempt(rid):
+            raise LabelError(
+                "a previous label purchase attempt did not record a result — "
+                f"search the Shippo dashboard for {label_metadata(rid)!r} to see "
+                "whether it was charged, before retrying "
+                "(clear with: etsy-auto-print clear-attempt)"
+            )
+        try:
+            txn = self.client.buy_label(
+                rate["object_id"],
+                self.config.file_type,
+                metadata=custom_label_metadata(rid),
+            )
+        except ShippoError as exc:
+            raise LabelError(f"label purchase failed: {exc}") from exc
+        if txn.get("status") != "SUCCESS":
+            msgs = "; ".join(
+                m.get("text", str(m)) for m in txn.get("messages", [])
+            )
+            raise LabelError(f"label purchase not successful: {msgs or txn.get('status')}")
+
+        self.store.save_label(
+            rid,
+            object_id=txn.get("object_id", ""),
+            carrier=rate.get("provider", ""),
+            service=rate.get("servicelevel", {}).get("name", ""),
+            service_token=rate.get("servicelevel", {}).get("token", ""),
+            amount=rate.get("amount", ""),
+            currency=rate.get("currency", ""),
+            tracking_number=txn.get("tracking_number", ""),
+            tracking_url=txn.get("tracking_url_provider", ""),
+            label_url=txn.get("label_url", ""),
+            weight_oz=parcel["weight"],
+            length_in=parcel["length"],
+            width_in=parcel["width"],
+            height_in=parcel["height"],
+            is_test=self.client.is_test,
+            kind="custom",
+            quantities_json=quantities_json,
+        )
+        self.store.clear_label_attempt(rid)
+        note = (
+            f"custom label {rate.get('provider')} "
+            f"{rate.get('servicelevel', {}).get('name')} "
+            f"{rate.get('amount')} {rate.get('currency')}"
+            + (" [TEST]" if self.client.is_test else "")
+        )
+        state = self.store.get(rid)["state"]
+        if replacing or state in ("label_purchased", "label_printed", "tracking_posted", "done"):
+            # Keep a finished order finished until the new label is printed.
+            # The purchase itself is recorded on the current label row.
+            self.store.note(rid, note)
+        else:
+            self.store.transition(rid, "label_purchased", note)
+
+    def _checked_address(self, receipt: dict) -> dict:
+        rid = receipt["receipt_id"]
+        address_to = build_address_to(receipt)
+        if address_to["country"] != self.config.ship_from.get("country", "US"):
+            raise LabelError(
+                f"international order to {address_to['country']} — this program "
+                "cannot buy it, because customs declarations are not configured. "
+                "Buy this one on Etsy (Etsy fills in the customs form from the "
+                "order), then it will close out here on its own."
+            )
+        try:
+            created = self.client.create_address(address_to, validate=True)
+        except ShippoError as exc:
+            raise LabelError(f"address validation call failed: {exc}") from exc
+        validation = created.get("validation_results") or {}
+        if validation.get("is_valid") is False:
+            msgs = "; ".join(m.get("text", "") for m in validation.get("messages", []))
+            if self.client.is_test:
+                log.warning(
+                    "Order #%s: address validation says %s — ignoring, because a "
+                    "TEST token cannot validate addresses. This check is live "
+                    "in production.",
+                    rid, msgs or "invalid",
+                )
+            elif not self.config.validate_addresses:
+                log.warning(
+                    "Order #%s: address validation says %s — continuing anyway "
+                    "(labels.validate_addresses = false)", rid, msgs or "invalid",
+                )
+            else:
+                raise LabelError(
+                    f"address failed validation: {msgs or 'no details'} — check the "
+                    "buyer's address on Etsy. If it is genuinely deliverable and "
+                    "the carrier just doesn't recognise it (common for new builds "
+                    "and rural routes), set labels.validate_addresses = false"
+                )
+        return address_to
+
+    def _rate_for(self, receipt: dict, address_to: dict, parcel: dict) -> dict:
+        service = required_service(receipt, self.config)
+        try:
+            shipment = self.client.create_shipment(self.config.ship_from, address_to, parcel)
+        except ShippoError as exc:
+            raise LabelError(f"shipment creation failed: {exc}") from exc
+        return pick_rate(shipment.get("rates", []), self.config.allowed_providers, service)
 
     def _print(self, rid: int) -> str:
         """Send the label already saved for this order to the printer.

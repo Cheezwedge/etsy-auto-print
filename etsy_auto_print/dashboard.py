@@ -70,7 +70,17 @@ from .config_form import (
     rows_from_box_form,
     sync_item_parcels,
 )
+from .custom_label import (
+    ConfirmRequired,
+    buy_custom,
+    parse_request,
+    plan_custom,
+    quantities_from_receipt,
+    quote_custom,
+    titles_from_receipt,
+)
 from .labels import LabelError, format_ounces, plan_parcel
+from .shippo import make_client
 from .shipdate import POLICIES
 from .notify import Notifier
 from .pipeline import delay_phrase, describe_delay, format_countdown, release_timestamp, set_label_delay, waiting_to_print
@@ -309,6 +319,7 @@ ORDERS = """
             <input type="hidden" name="receipt_id" value="{{ w.receipt_id }}">
             <button class="primary">Print now</button>
           </form>
+          <a class="btn" href="{{ url_for('custom_label', receipt_id=w.receipt_id) }}">Custom label</a>
           <form method="post" action="{{ url_for('action', name='skip') }}"
                 onsubmit="return confirm('Skip order #{{ w.receipt_id }}? No postage will be bought and nothing will print.')">
             <input type="hidden" name="receipt_id" value="{{ w.receipt_id }}">
@@ -368,6 +379,9 @@ ORDERS = """
       <td class="muted">{{ r.parcel or '' }}</td>
       <td>
         <div class="actions">
+        {% if r.can_custom %}
+        <a class="btn" href="{{ url_for('custom_label', receipt_id=r.receipt_id) }}">Custom label</a>
+        {% endif %}
         {% if r.has_label %}
         <form method="post" action="{{ url_for('action', name='reprint-label') }}">
           <input type="hidden" name="receipt_id" value="{{ r.receipt_id }}">
@@ -398,7 +412,9 @@ ORDERS = """
     {% endfor %}
   </table></div>
   <p class="muted">Reprint label sends the purchased label to the printer again
-     and never buys postage. Reprint slip prints the packing slip again.</p>
+     and never buys postage. Reprint slip prints the packing slip again.
+     Custom label lets you change quantities, box, or weight, then buy a new
+     label after you confirm the cost.</p>
   {% endif %}
 </div>
 
@@ -417,6 +433,121 @@ ORDERS = """
   <p class="muted">PDF, PNG or ZPL, up to {{ max_upload_mb }} MB.</p>
 </div>
 {% if output %}<div class="card"><h2>Output</h2><pre>{{ output }}</pre></div>{% endif %}
+"""
+
+CUSTOM_LABEL = """
+<div class="card">
+  <h2>Custom label · order {{ receipt_id }}</h2>
+  <p class="muted">{{ buyer or 'Buyer' }}. Change quantities if you are shipping
+     more or less than the buyer ordered. The box and weight follow the same
+     rules as an automatic label unless you override them. Getting a rate
+     does not buy postage.</p>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <form method="post">
+    <div class="wrap"><table>
+      <tr><th>SKU</th><th>Item</th><th>Qty</th></tr>
+      {% for row in lines %}
+      <tr>
+        <td>
+          <input type="hidden" name="sku" value="{{ row.sku }}">
+          {{ row.sku or '(no sku)' }}
+        </td>
+        <td class="muted">{{ row.title }}</td>
+        <td><input name="qty" type="number" min="0" step="1" value="{{ row.qty }}"
+                   inputmode="numeric" style="width:5.5em"></td>
+      </tr>
+      {% endfor %}
+    </table></div>
+    {% if catalog %}
+    <div class="row">
+      <label>Add a catalog SKU
+        <select name="add_sku">
+          <option value="">—</option>
+          {% for sku in catalog %}
+          <option value="{{ sku }}">{{ sku }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>Qty
+        <input name="add_qty" type="number" min="1" step="1" value="1"
+               inputmode="numeric" style="width:5.5em">
+      </label>
+    </div>
+    {% endif %}
+    <div class="grid" style="margin-top:14px">
+      <label>Box
+        <select name="box">
+          <option value="">Automatic</option>
+          {% for name in parcel_names %}
+          <option value="{{ name }}" {{ 'selected' if box == name else '' }}>{{ name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>Total weight override (oz)
+        <input name="weight_oz" value="{{ weight_oz or '' }}" inputmode="decimal"
+               placeholder="items + box">
+      </label>
+    </div>
+    {% if plan %}
+    <p style="margin-top:14px"><b>{{ plan }}</b></p>
+    {% endif %}
+    {% if quote %}
+    <p><b>{{ quote.provider }} {{ quote.service_name }} · {{ quote.amount }} {{ quote.currency }}</b>
+       {% if test_mode %}<span class="pill">TEST</span>{% endif %}</p>
+    {% if existing %}
+    <p class="muted">This order already has a label
+      ({{ existing.carrier }} {{ existing.service }} {{ existing.amount }} {{ existing.currency }},
+      {{ existing.tracking_number }}). Buying a custom label purchases <b>new</b> postage.
+      Reprint label still reprints the newest label and never buys.</p>
+    <label class="checks" style="display:flex;gap:8px;align-items:center;margin:8px 0">
+      <input type="checkbox" name="refund_previous" value="1"
+             {{ 'checked' if refund_previous else '' }}>
+      Ask Shippo to refund the previous unused label after the new one is bought
+    </label>
+    <p class="muted">Refunds are optional and never automatic. Shippo only refunds
+      unused labels, within 90 days, and rejects the request if the carrier
+      already scanned the parcel. A refunded label cannot be used.</p>
+    {% else %}
+    <p class="muted">Buying this label uses these quantities instead of the
+      automatic label, so the poller will not buy a second one.</p>
+    {% endif %}
+    <input type="hidden" name="expect_amount" value="{{ quote.amount }}">
+    <label class="checks" style="display:flex;gap:8px;align-items:center;margin:12px 0">
+      <input type="checkbox" name="confirm" value="1" required>
+      I confirm buying new postage for {{ quote.amount }} {{ quote.currency }}
+    </label>
+    <div class="row">
+      <button class="primary" type="submit" name="action" value="buy">
+        Buy and print for {{ quote.amount }} {{ quote.currency }}
+      </button>
+      <button type="submit" name="action" value="quote">Update rate</button>
+      <a class="btn" href="{{ url_for('orders') }}">Cancel</a>
+    </div>
+    {% else %}
+    <div class="row">
+      <button type="submit" name="action" value="preview">Update weight</button>
+      <button class="primary" type="submit" name="action" value="quote">Get Shippo rate</button>
+      <a class="btn" href="{{ url_for('orders') }}">Cancel</a>
+    </div>
+    {% endif %}
+  </form>
+  {% if history %}
+  <h2 style="margin-top:18px">Labels bought</h2>
+  <div class="wrap"><table>
+    <tr><th>When</th><th>Kind</th><th>Service</th><th>Cost</th><th>Tracking</th><th>Refund</th></tr>
+    {% for item in history %}
+    <tr>
+      <td class="muted">{{ item.when }}</td>
+      <td>{{ item.kind }}</td>
+      <td>{{ item.carrier }} {{ item.service }}</td>
+      <td>{{ item.amount }} {{ item.currency }}</td>
+      <td class="muted">{{ item.tracking_number }}</td>
+      <td class="muted">{{ item.refund_status or '' }}</td>
+    </tr>
+    {% endfor %}
+  </table></div>
+  {% endif %}
+</div>
 """
 
 ITEMS = """
@@ -1027,6 +1158,7 @@ def create_app(config_path: Path, password: str | None = None) -> Flask:
                     "countdown": countdown,
                     "parcel": _parcel_summary(config, store.get_receipt_json(r["receipt_id"])),
                     "has_label": store.get_label(r["receipt_id"]) is not None,
+                    "can_custom": bool(r["receipt_json"]) and config.labels.enabled,
                     "can_reprint_slip": (
                         bool(r["receipt_json"])
                         and r["state"] not in ("new", "waiting", "releasing")
@@ -1039,6 +1171,183 @@ def create_app(config_path: Path, password: str | None = None) -> Flask:
                     delayed=delayed, delay_amount=delay_amount, delay_unit=delay_unit,
                     max_upload_mb=MAX_UPLOAD_BYTES // (1024 * 1024),
                     output=session.pop("output", None))
+
+    def _custom_form_state(config, store, receipt, form=None):
+        form = form or {}
+        receipt_qty = quantities_from_receipt(receipt)
+        titles = titles_from_receipt(receipt)
+        overrides = {}
+        skus = form.getlist("sku") if hasattr(form, "getlist") else []
+        qtys = form.getlist("qty") if hasattr(form, "getlist") else []
+        if skus:
+            for sku, qty_text in zip(skus, qtys):
+                try:
+                    overrides[sku] = int(qty_text)
+                except (TypeError, ValueError) as exc:
+                    raise LabelError(f"quantity for {sku!r} must be a whole number") from exc
+        add_sku = (form.get("add_sku") or "").strip() if form else ""
+        if add_sku:
+            try:
+                add_qty = int(form.get("add_qty") or 1)
+            except (TypeError, ValueError) as exc:
+                raise LabelError("added quantity must be a whole number") from exc
+            overrides[add_sku] = overrides.get(add_sku, receipt_qty.get(add_sku, 0)) + add_qty
+        request_obj = parse_request(
+            receipt,
+            config.labels,
+            overrides=overrides or None,
+            box=form.get("box") if form else None,
+            weight_oz=form.get("weight_oz") if form else None,
+            refund_previous=bool(form.get("refund_previous")) if form else False,
+        )
+        lines = []
+        seen = set()
+        for sku, qty in request_obj.quantities.items():
+            lines.append({
+                "sku": sku,
+                "title": titles.get(sku) or sku or "item",
+                "qty": qty,
+            })
+            seen.add(sku)
+        catalog = [
+            sku for sku in sorted(config.labels.item_weights_oz)
+            if sku not in seen
+        ]
+        plan = None
+        plan_error = ""
+        try:
+            planned = plan_custom(receipt, config.labels, request_obj)
+            plan = (
+                f"{format_ounces(planned.total_oz)} oz in {planned.preset} "
+                f"({format_ounces(planned.item_weight_oz)} product + "
+                f"{format_ounces(planned.packaging_oz)} box)"
+            )
+            if planned.weight_override_oz is not None:
+                plan += (
+                    f" · override {format_ounces(planned.weight_override_oz)} oz"
+                    f" (computed {format_ounces(planned.computed_oz)} oz)"
+                )
+        except LabelError as exc:
+            plan_error = str(exc)
+        history = []
+        for item in store.label_history(receipt["receipt_id"]):
+            history.append({
+                "when": datetime.fromtimestamp(item["created_at"]).strftime("%m-%d %H:%M"),
+                "kind": item["kind"],
+                "carrier": item["carrier"],
+                "service": item["service"],
+                "amount": item["amount"],
+                "currency": item["currency"],
+                "tracking_number": item["tracking_number"],
+                "refund_status": item["refund_status"],
+            })
+        existing = store.get_label(receipt["receipt_id"])
+        return {
+            "receipt_id": receipt["receipt_id"],
+            "buyer": receipt.get("name"),
+            "lines": lines,
+            "catalog": catalog,
+            "parcel_names": list(config.labels.parcels),
+            "box": request_obj.box or "",
+            "weight_oz": "" if request_obj.weight_oz is None else request_obj.weight_oz,
+            "plan": plan,
+            "error": plan_error,
+            "quote": None,
+            "existing": dict(existing) if existing is not None else None,
+            "refund_previous": request_obj.refund_previous,
+            "history": history,
+            "test_mode": str(config.labels.token).startswith("shippo_test_"),
+            "request_obj": request_obj,
+        }
+
+    def _custom_labeler(config, store):
+        printer = get_printer(config)
+        client = make_client(config.labels.token, config.labels.allow_live)
+        from .labels import Labeler
+        return printer, Labeler(config.labels, store, printer, client)
+
+    @app.route("/orders/<int:receipt_id>/custom-label", methods=["GET", "POST"])
+    @protected
+    def custom_label(receipt_id):
+        try:
+            config = cfg()
+        except ConfigError as exc:
+            flash(str(exc), "err")
+            return redirect(url_for("orders"))
+        if not config.labels.enabled:
+            flash("Labels are not enabled.", "err")
+            return redirect(url_for("orders"))
+        store = Store(config.db_path)
+        receipt = store.get_receipt_json(receipt_id)
+        if receipt is None:
+            flash(f"Order #{receipt_id} not found.", "err")
+            return redirect(url_for("orders"))
+        form = request.form if request.method == "POST" else None
+        try:
+            state = _custom_form_state(config, store, receipt, form)
+        except LabelError as exc:
+            flash(str(exc), "err")
+            return redirect(url_for("custom_label", receipt_id=receipt_id))
+
+        action = (form.get("action") if form else "") or ""
+        if request.method == "POST" and action in ("quote", "buy"):
+            if state["error"]:
+                return page(CUSTOM_LABEL, "Custom label", "orders", **{
+                    k: v for k, v in state.items() if k != "request_obj"
+                })
+            try:
+                printer, labeler = _custom_labeler(config, store)
+                quote = quote_custom(receipt, store, labeler, state["request_obj"])
+                state["quote"] = quote
+            except Exception as exc:
+                state["error"] = str(exc)
+                return page(CUSTOM_LABEL, "Custom label", "orders", **{
+                    k: v for k, v in state.items() if k != "request_obj"
+                })
+            if action == "quote":
+                return page(CUSTOM_LABEL, "Custom label", "orders", **{
+                    k: v for k, v in state.items() if k != "request_obj"
+                })
+            if not form.get("confirm"):
+                state["error"] = (
+                    f"Confirm buying {quote.amount} {quote.currency} before postage is purchased."
+                )
+                return page(CUSTOM_LABEL, "Custom label", "orders", **{
+                    k: v for k, v in state.items() if k != "request_obj"
+                })
+            try:
+                from .auth import AuthError, TokenStore
+                from .etsy import EtsyClient
+                try:
+                    tokens = TokenStore(config)
+                    etsy = EtsyClient(config, tokens) if tokens.authorized else None
+                except AuthError:
+                    etsy = None
+                result = buy_custom(
+                    receipt,
+                    store,
+                    printer,
+                    labeler,
+                    state["request_obj"],
+                    confirm=True,
+                    expect_amount=form.get("expect_amount") or quote.amount,
+                    etsy=etsy,
+                )
+            except (LabelError, ConfirmRequired) as exc:
+                state["error"] = str(exc)
+                return page(CUSTOM_LABEL, "Custom label", "orders", **{
+                    k: v for k, v in state.items() if k != "request_obj"
+                })
+            flash(
+                f"Bought custom label for order #{receipt_id} "
+                f"({result.quote.amount} {result.quote.currency}) -> {result.destination}",
+                "ok",
+            )
+            return redirect(url_for("orders"))
+
+        return page(CUSTOM_LABEL, "Custom label", "orders", **{
+            k: v for k, v in state.items() if k != "request_obj"
+        })
 
     @app.route("/orders/delay", methods=["POST"], endpoint="set_label_delay")
     @protected

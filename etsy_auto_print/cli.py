@@ -19,6 +19,8 @@
     etsy-auto-print print-now ID      buy postage and print a waiting order now
     etsy-auto-print skip ID           drop a waiting order without buying postage
     etsy-auto-print refund ID         request postage back on an unused label
+    etsy-auto-print custom-label ID [SKU=qty ...]
+                                      quote a custom label; --confirm buys it
     etsy-auto-print update            pull, install, restart poller and dashboard
 """
 
@@ -40,6 +42,14 @@ from .update import request_stop, serve_until_stopped
 from .auth import AuthError, TokenStore, authorize
 from .config import Config, ConfigError, load_config
 from .etsy import EtsyApiError, EtsyClient
+from .custom_label import (
+    ConfirmRequired,
+    buy_custom,
+    format_quote,
+    parse_qty_overrides,
+    parse_request,
+    quote_custom,
+)
 from .labels import (
     LabelError,
     Labeler,
@@ -287,6 +297,17 @@ def cmd_show(config, args) -> int:
             f"{label['amount']} {label['currency']}{test}\n"
             f"Tracking: {label['tracking_number']}  {label['tracking_url']}"
         )
+    history = store.label_history(args.receipt_id)
+    if len(history) > 1:
+        print("Labels bought:")
+        for item in history:
+            test = " [TEST]" if item["is_test"] else ""
+            refund = f"  refund {item['refund_status']}" if item["refund_status"] else ""
+            print(
+                f"  {item['kind']}: {item['carrier']} {item['service']} "
+                f"{item['amount']} {item['currency']}  {item['tracking_number']}"
+                f"{test}{refund}"
+            )
     print("\nHistory:")
     for ev in store.events(args.receipt_id):
         at = datetime.fromtimestamp(ev["at"]).strftime("%Y-%m-%d %H:%M:%S")
@@ -1247,6 +1268,65 @@ def cmd_mark_shipped(config, args) -> int:
     return 1 if failures else 0
 
 
+def cmd_custom_label(config, args) -> int:
+    """Quote a custom-quantity label, and buy it only with --confirm."""
+    store = Store(config.db_path)
+    if not config.labels.enabled:
+        print("Labels are not enabled in config.toml.", file=sys.stderr)
+        return 1
+    receipt = store.get_receipt_json(args.receipt_id)
+    if receipt is None:
+        print(f"Order #{args.receipt_id} not found.", file=sys.stderr)
+        return 1
+    printer = get_printer(config)
+    labeler = _build_labeler(config, store, printer)
+    if labeler is None:
+        print("Labels are not enabled in config.toml.", file=sys.stderr)
+        return 1
+    try:
+        overrides = parse_qty_overrides(args.quantities)
+        request = parse_request(
+            receipt,
+            config.labels,
+            overrides=overrides,
+            box=args.box,
+            weight_oz=args.weight_oz,
+            refund_previous=args.refund_previous,
+        )
+        quote = quote_custom(receipt, store, labeler, request)
+    except LabelError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(format_quote(quote))
+    if not args.confirm:
+        print("Postage was not bought. Re-run with --confirm to buy this label.")
+        return 0
+
+    try:
+        etsy = _build_client(config)
+    except AuthError:
+        etsy = None
+    try:
+        result = buy_custom(
+            receipt,
+            store,
+            printer,
+            labeler,
+            request,
+            confirm=True,
+            expect_amount=args.expect_amount or quote.amount,
+            etsy=etsy,
+        )
+    except (LabelError, ConfirmRequired) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Bought and printed custom label -> {result.destination}")
+    for note in result.notes:
+        print(note)
+    return 0
+
+
 def cmd_refund(config, args) -> int:
     """Ask Shippo for the postage back on a label that will never be used.
 
@@ -1307,6 +1387,7 @@ def cmd_refund(config, args) -> int:
     if status != "ERROR":
         print("Do not ship this parcel with that label; a refunded label is rejected.")
     store.note(args.receipt_id, f"Shippo refund requested: {status}")
+    store.mark_label_refund(label["object_id"], status)
     return 0
 
 
@@ -1520,6 +1601,39 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("receipt_id", type=int)
     p.set_defaults(func=cmd_refund)
+
+    p = sub.add_parser(
+        "custom-label",
+        help="quote or buy a label for custom quantities (needs --confirm to buy)",
+    )
+    p.add_argument("receipt_id", type=int)
+    p.add_argument(
+        "quantities",
+        nargs="*",
+        help="SKU=qty overrides, for example MUG-1=2. Unlisted SKUs keep the order quantity.",
+    )
+    p.add_argument("--box", default=None, help="packaging preset to use instead of the automatic box")
+    p.add_argument(
+        "--weight-oz",
+        default=None,
+        help="total label weight in ounces, instead of items plus box",
+    )
+    p.add_argument(
+        "--refund-previous",
+        action="store_true",
+        help="after buying, ask Shippo to refund the previous unused label",
+    )
+    p.add_argument(
+        "--confirm",
+        action="store_true",
+        help="buy the quoted postage. Without this flag the command only quotes.",
+    )
+    p.add_argument(
+        "--expect-amount",
+        default=None,
+        help="refuse to buy if the rate is no longer this amount",
+    )
+    p.set_defaults(func=cmd_custom_label)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
