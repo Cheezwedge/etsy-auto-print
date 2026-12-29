@@ -121,7 +121,9 @@ def _build_labeler(config: Config, store: Store, printer) -> Labeler | None:
     client = make_client(config.labels.token, config.labels.allow_live)
     if client.is_test:
         logging.info("Shippo TEST mode: labels are fake and free")
-    return Labeler(config.labels, store, printer, client)
+    labeler = Labeler(config.labels, store, printer, client)
+    labeler.approve_base_url = config.approve_base_url
+    return labeler
 
 
 def _build_notifier(config: Config) -> Notifier:

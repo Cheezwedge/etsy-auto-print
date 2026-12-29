@@ -70,6 +70,14 @@ from .config_form import (
     rows_from_box_form,
     sync_item_parcels,
 )
+from .approval import (
+    ApprovalError,
+    PriceChanged,
+    approval_view,
+    approve_purchase,
+    reject_approval,
+    token_matches,
+)
 from .custom_label import (
     ConfirmRequired,
     buy_custom,
@@ -168,7 +176,7 @@ background:var(--bg);color:var(--ink);font:14px inherit}
 .actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .actions form{margin:0}
 .countdown{font-variant-numeric:tabular-nums;font-weight:600}
-.state-waiting{color:var(--warn);font-weight:600}
+.state-waiting,.state-awaiting_approval{color:var(--warn);font-weight:600}
 .flash{padding:11px 14px;border-radius:8px;margin-bottom:12px;font-size:14px}
 .flash.ok{background:var(--okbg);border:1px solid var(--ok)}
 .flash.err{background:var(--failbg);border:1px solid var(--fail)}
@@ -315,7 +323,7 @@ ORDERS = """
         {% if w.state == 'waiting' %}
         <div class="actions">
           <form method="post" action="{{ url_for('action', name='print-now') }}"
-                onsubmit="return confirm('Buy postage and print order #{{ w.receipt_id }} now?')">
+                onsubmit="return confirm('{{ 'Prepare label for approval' if approval_mode else 'Buy postage and print' }} for order #{{ w.receipt_id }} now?')">
             <input type="hidden" name="receipt_id" value="{{ w.receipt_id }}">
             <button class="primary">Print now</button>
           </form>
@@ -372,13 +380,20 @@ ORDERS = """
     {% for r in rows %}
     <tr>
       <td>{{ r.receipt_id }}</td>
-      <td class="state-{{ r.state }}">{{ r.state }}</td>
+      <td class="state-{{ r.state }}">{{ 'Awaiting approval' if r.state == 'awaiting_approval' else r.state }}</td>
       <td>{{ r.buyer or '?' }}</td>
       <td class="muted">{{ r.updated }}</td>
       <td class="muted">{{ r.error or r.ships or r.countdown or '' }}</td>
       <td class="muted">{{ r.parcel or '' }}</td>
       <td>
         <div class="actions">
+        {% if r.state == 'awaiting_approval' %}
+        <a class="btn" href="{{ url_for('approve_order', receipt_id=r.receipt_id) }}">Approve</a>
+        <form method="post" action="{{ url_for('reject_order', receipt_id=r.receipt_id) }}"
+              onsubmit="return confirm('Reject order #{{ r.receipt_id }}? No postage will be bought.')">
+          <button>Reject</button>
+        </form>
+        {% endif %}
         {% if r.can_custom %}
         <a class="btn" href="{{ url_for('custom_label', receipt_id=r.receipt_id) }}">Custom label</a>
         {% endif %}
@@ -547,6 +562,36 @@ CUSTOM_LABEL = """
     {% endfor %}
   </table></div>
   {% endif %}
+</div>
+"""
+
+APPROVE = """
+<div class="card">
+  <h2>Approve label · order {{ receipt_id }}</h2>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <p><b>{{ buyer or 'Buyer' }}</b></p>
+  <pre>{{ items }}</pre>
+  <p>{{ parcel }}</p>
+  <p><b>{{ provider }} {{ service }} · {{ amount }} {{ currency }}</b></p>
+  <p class="muted">Nothing is bought until you confirm this price. If the rate
+     has changed since the notification, this page shows the new price and
+     asks again.</p>
+  <form method="post">
+    {% if token %}<input type="hidden" name="token" value="{{ token }}">{% endif %}
+    <input type="hidden" name="confirm_amount" value="{{ amount }}">
+    <label class="checks" style="display:flex;gap:8px;align-items:center;margin:12px 0">
+      <input type="checkbox" name="confirm" value="1" required>
+      I confirm buying postage for {{ amount }} {{ currency }}
+    </label>
+    <div class="row">
+      <button class="primary" type="submit" name="action" value="approve">
+        Buy and print for {{ amount }} {{ currency }}
+      </button>
+      <button type="submit" name="action" value="reject">Reject</button>
+      <a class="btn" href="{{ url_for('custom_label', receipt_id=receipt_id) }}">Custom label</a>
+      <a class="btn" href="{{ url_for('orders') }}">Cancel</a>
+    </div>
+  </form>
 </div>
 """
 
@@ -724,6 +769,24 @@ CONFIG = """
             <option value="{{ settings.default_parcel }}" selected>{{ settings.default_parcel }} (missing)</option>
             {% endif %}
           </select>
+        </label>
+        <label>Postage purchase
+          <select name="purchase_mode">
+            <option value="automatic" {{ 'selected' if settings.purchase_mode == 'automatic' }}>Automatic</option>
+            <option value="approval" {{ 'selected' if settings.purchase_mode == 'approval' }}>Approval required</option>
+          </select>
+        </label>
+        <label>Approve link lasts (hours)
+          <input name="approval_link_hours" type="number" min="1" max="168" required
+                 value="{{ settings.approval_link_hours }}">
+        </label>
+        <label>Reminder after (minutes, 0 = off)
+          <input name="approval_reminder_minutes" type="number" min="0" required
+                 value="{{ settings.approval_reminder_minutes }}">
+        </label>
+        <label>Approve link base URL
+          <input name="approve_base_url" value="{{ settings.approve_base_url }}"
+                 placeholder="https://labels.example.com">
         </label>
         <label>When Etsy is told it shipped
           <select name="mark_shipped">
@@ -1129,6 +1192,7 @@ def create_app(config_path: Path, password: str | None = None) -> Flask:
         waiting = 0
         delayed = []
         delay_amount, delay_unit = 0, "minutes"
+        config = None
         try:
             config = cfg()
             store = Store(config.db_path)
@@ -1148,12 +1212,19 @@ def create_app(config_path: Path, password: str | None = None) -> Flask:
                     countdown = "due now" if remaining <= 0 else format_countdown(remaining)
                 elif r["state"] == "releasing":
                     countdown = "printing…"
+                approval = store.get_approval(r["receipt_id"])
+                approval_note = ""
+                if r["state"] == "awaiting_approval" and approval is not None:
+                    approval_note = (
+                        f"{approval['provider']} {approval['service']} · "
+                        f"{approval['amount']} {approval['currency']}"
+                    )
                 rows.append({
                     "receipt_id": r["receipt_id"],
                     "state": r["state"],
                     "buyer": r["buyer_name"],
                     "updated": datetime.fromtimestamp(r["updated_at"]).strftime("%m-%d %H:%M"),
-                    "error": r["error"],
+                    "error": r["error"] or approval_note,
                     "ships": ships,
                     "countdown": countdown,
                     "parcel": _parcel_summary(
@@ -1171,9 +1242,14 @@ def create_app(config_path: Path, password: str | None = None) -> Flask:
             rows.reverse()
         except Exception as exc:
             flash(f"Could not read orders: {exc}", "err")
+        approval_mode = bool(
+            config is not None
+            and getattr(config.labels, "purchase_mode", "automatic") == "approval"
+        )
         return page(ORDERS, "Orders", "orders", rows=rows, waiting=waiting,
                     delayed=delayed, delay_amount=delay_amount, delay_unit=delay_unit,
                     max_upload_mb=MAX_UPLOAD_BYTES // (1024 * 1024),
+                    approval_mode=approval_mode,
                     output=session.pop("output", None))
 
     def _custom_form_state(config, store, receipt, form=None):
@@ -1352,6 +1428,128 @@ def create_app(config_path: Path, password: str | None = None) -> Flask:
         return page(CUSTOM_LABEL, "Custom label", "orders", **{
             k: v for k, v in state.items() if k != "request_obj"
         })
+
+    def _approval_labeler(config, store):
+        printer = get_printer(config)
+        client = make_client(config.labels.token, config.labels.allow_live)
+        from .labels import Labeler
+        labeler = Labeler(config.labels, store, printer, client)
+        labeler.approve_base_url = config.approve_base_url
+        return printer, labeler
+
+    def _render_approve(config, store, receipt_id, token="", error=""):
+        receipt = store.get_receipt_json(receipt_id)
+        view = approval_view(store, receipt) if receipt else None
+        if receipt is None or view is None:
+            flash(f"Order #{receipt_id} is not awaiting approval.", "err")
+            return redirect(url_for("orders"))
+        if view.status != "pending":
+            flash(f"Order #{receipt_id} is {view.status}.", "err")
+            return redirect(url_for("orders"))
+        return page(
+            APPROVE, "Approve label", "orders",
+            receipt_id=receipt_id, buyer=view.buyer, items=view.items,
+            parcel=view.parcel, provider=view.provider, service=view.service,
+            amount=view.amount, currency=view.currency, token=token, error=error,
+        )
+
+    def _handle_approve_post(config, store, receipt_id, token, dashboard):
+        receipt = store.get_receipt_json(receipt_id)
+        if receipt is None:
+            flash(f"Order #{receipt_id} not found.", "err")
+            return redirect(url_for("orders"))
+        action = request.form.get("action") or "approve"
+        if action == "reject":
+            try:
+                reject_approval(store, receipt_id)
+            except ApprovalError as exc:
+                flash(str(exc), "err")
+                return redirect(url_for("orders"))
+            flash(f"Order #{receipt_id} rejected. Postage was not bought.", "ok")
+            return redirect(url_for("orders"))
+        if not request.form.get("confirm"):
+            return _render_approve(
+                config, store, receipt_id, token,
+                error="Confirm the price before postage is bought.",
+            )
+        printer, labeler = _approval_labeler(config, store)
+        notifier = Notifier(
+            config.ntfy_url, config.pushover_user_key, config.pushover_api_token,
+            on_order=config.notify_on_order,
+        )
+        try:
+            destination = approve_purchase(
+                receipt, store, printer, labeler,
+                token=token or None,
+                confirm_amount=request.form.get("confirm_amount"),
+                dashboard=dashboard,
+                notifier=notifier,
+                base_url=config.approve_base_url,
+                link_hours=config.labels.approval_link_hours,
+            )
+        except PriceChanged as exc:
+            if exc.new_url:
+                flash(str(exc), "err")
+                return redirect(exc.new_url)
+            return _render_approve(config, store, receipt_id, "", error=str(exc))
+        except (ApprovalError, LabelError) as exc:
+            return _render_approve(config, store, receipt_id, token, error=str(exc))
+        flash(
+            f"Approved label for order #{receipt_id} -> {destination}",
+            "ok",
+        )
+        return redirect(url_for("orders"))
+
+    @app.route("/orders/<int:receipt_id>/approve", methods=["GET", "POST"])
+    @protected
+    def approve_order(receipt_id):
+        try:
+            config = cfg()
+        except ConfigError as exc:
+            flash(str(exc), "err")
+            return redirect(url_for("orders"))
+        store = Store(config.db_path)
+        if request.method == "POST":
+            return _handle_approve_post(config, store, receipt_id, "", dashboard=True)
+        return _render_approve(config, store, receipt_id)
+
+    @app.route("/orders/<int:receipt_id>/reject", methods=["POST"])
+    @protected
+    def reject_order(receipt_id):
+        try:
+            config = cfg()
+        except ConfigError as exc:
+            flash(str(exc), "err")
+            return redirect(url_for("orders"))
+        store = Store(config.db_path)
+        try:
+            reject_approval(store, receipt_id)
+        except ApprovalError as exc:
+            flash(str(exc), "err")
+            return redirect(url_for("orders"))
+        flash(f"Order #{receipt_id} rejected. Postage was not bought.", "ok")
+        return redirect(url_for("orders"))
+
+    @app.route("/approve/<int:receipt_id>", methods=["GET", "POST"])
+    def approve_link(receipt_id):
+        # The signed token is the capability for this one order. Other
+        # dashboard pages stay behind the password when one is set.
+        try:
+            config = cfg()
+        except ConfigError as exc:
+            return Response(str(exc), status=400, mimetype="text/plain")
+        store = Store(config.db_path)
+        token = (request.values.get("token") or "").strip()
+        approval = store.get_approval(receipt_id)
+        if (
+            approval is None
+            or not token
+            or not token_matches(store, receipt_id, str(approval["amount"]), token)
+        ):
+            return Response("This approval link is invalid or has expired.", status=403, mimetype="text/plain")
+        if request.method == "POST":
+            return _handle_approve_post(config, store, receipt_id, token, dashboard=False)
+        return _render_approve(config, store, receipt_id, token)
 
     @app.route("/orders/delay", methods=["POST"], endpoint="set_label_delay")
     @protected

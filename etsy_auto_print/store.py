@@ -32,6 +32,7 @@ STATES = (
     "tracking_posted",
     "done",
     "held",
+    "awaiting_approval",
 )
 
 _SCHEMA = """
@@ -97,6 +98,26 @@ CREATE TABLE IF NOT EXISTS label_history (
     kind            TEXT NOT NULL DEFAULT 'auto',
     quantities_json TEXT NOT NULL DEFAULT '',
     refund_status   TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS label_approvals (
+    receipt_id      INTEGER PRIMARY KEY,
+    amount          TEXT NOT NULL,
+    currency        TEXT NOT NULL,
+    provider        TEXT NOT NULL DEFAULT '',
+    service         TEXT NOT NULL DEFAULT '',
+    service_token   TEXT NOT NULL DEFAULT '',
+    rate_object_id  TEXT NOT NULL DEFAULT '',
+    weight_oz       REAL,
+    length_in       REAL,
+    width_in        REAL,
+    height_in       REAL,
+    preset          TEXT NOT NULL DEFAULT '',
+    token_hash      TEXT NOT NULL,
+    expires_at      REAL NOT NULL,
+    created_at      REAL NOT NULL,
+    used_at         REAL,
+    reminded_at     REAL,
+    status          TEXT NOT NULL DEFAULT 'pending'
 );
 CREATE TABLE IF NOT EXISTS listing_stock (
     listing_id INTEGER PRIMARY KEY,
@@ -492,6 +513,119 @@ class Store:
         self.conn.execute(
             "UPDATE label_history SET refund_status = ? WHERE object_id = ?",
             (status, object_id),
+        )
+        self.conn.commit()
+
+    def save_approval(self, receipt_id: int, **fields) -> None:
+        now = time.time()
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO label_approvals (
+                receipt_id, amount, currency, provider, service, service_token,
+                rate_object_id, weight_oz, length_in, width_in, height_in, preset,
+                token_hash, expires_at, created_at, used_at, reminded_at, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending')
+            """,
+            (
+                receipt_id,
+                fields["amount"],
+                fields.get("currency") or "USD",
+                fields.get("provider") or "",
+                fields.get("service") or "",
+                fields.get("service_token") or "",
+                fields.get("rate_object_id") or "",
+                fields.get("weight_oz"),
+                fields.get("length_in"),
+                fields.get("width_in"),
+                fields.get("height_in"),
+                fields.get("preset") or "",
+                fields["token_hash"],
+                fields["expires_at"],
+                fields.get("created_at", now),
+            ),
+        )
+        self.conn.commit()
+
+    def get_approval(self, receipt_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM label_approvals WHERE receipt_id = ?", (receipt_id,)
+        ).fetchone()
+
+    def pending_approvals(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM label_approvals WHERE status = 'pending' ORDER BY created_at"
+        ).fetchall()
+
+    def consume_approval(self, receipt_id: int, token_hash: str, now: float) -> bool:
+        """Mark a pending approval used. False if it was already used or stale."""
+        self._begin_immediate()
+        try:
+            row = self.conn.execute(
+                "SELECT token_hash, expires_at, used_at, status FROM label_approvals "
+                "WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row["status"] != "pending"
+                or row["used_at"] is not None
+                or row["token_hash"] != token_hash
+                or float(row["expires_at"]) <= now
+            ):
+                self.conn.commit()
+                return False
+            self.conn.execute(
+                "UPDATE label_approvals SET used_at = ?, status = 'approved' "
+                "WHERE receipt_id = ?",
+                (now, receipt_id),
+            )
+            self.conn.commit()
+            return True
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def consume_approval_dashboard(self, receipt_id: int, now: float) -> bool:
+        """Dashboard Approve does not present the phone token, but still
+        single-uses the pending approval so a second tap cannot buy again."""
+        self._begin_immediate()
+        try:
+            row = self.conn.execute(
+                "SELECT expires_at, used_at, status FROM label_approvals "
+                "WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row["status"] != "pending"
+                or row["used_at"] is not None
+                or float(row["expires_at"]) <= now
+            ):
+                self.conn.commit()
+                return False
+            self.conn.execute(
+                "UPDATE label_approvals SET used_at = ?, status = 'approved' "
+                "WHERE receipt_id = ?",
+                (now, receipt_id),
+            )
+            self.conn.commit()
+            return True
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def close_approval(self, receipt_id: int, status: str) -> None:
+        self.conn.execute(
+            "UPDATE label_approvals SET status = ?, used_at = COALESCE(used_at, ?) "
+            "WHERE receipt_id = ?",
+            (status, time.time(), receipt_id),
+        )
+        self.conn.commit()
+
+    def mark_approval_reminded(self, receipt_id: int, now: float) -> None:
+        self.conn.execute(
+            "UPDATE label_approvals SET reminded_at = ? WHERE receipt_id = ?",
+            (now, receipt_id),
         )
         self.conn.commit()
 

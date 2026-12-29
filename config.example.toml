@@ -75,6 +75,11 @@ enabled = false
 # requires allow_live = true below — that's the safety interlock.
 shippo_token = ""
 allow_live = false
+# automatic (default) buys postage on the poll. approval quotes the label
+# and waits for you to approve it on the dashboard or from the phone link.
+# purchase_mode = "approval"
+# approval_link_hours = 24
+# approval_reminder_minutes = 60
 # Label format: PDF_4x6 (default, prints anywhere), PNG, or ZPLII (Zebra raw)
 file_type = "PDF_4x6"
 # Only consider rates from these carriers; empty list = cheapest of any.
@@ -280,3 +285,6 @@ on_order = true
 
 [dashboard]
 # password = "pick-something-long"
+# Base URL put in approve links. Use the Tailscale or Cloudflare Access URL
+# your phone can open. Leave blank to approve only from the dashboard.
+# approve_base_url = "https://labels.engworkslab.com"

@@ -332,7 +332,7 @@ def _ensure_slip(store: Store, printer: Printer, receipt: dict) -> None:
     except PrintError as exc:
         raise LabelError(str(exc)) from exc
     state = store.get(rid)["state"]
-    if state in ("new", "waiting", "releasing", "held"):
+    if state in ("new", "waiting", "releasing", "held", "awaiting_approval"):
         store.transition(rid, "slip_printed", f"slip -> {destination}")
     else:
         store.note(rid, f"slip -> {destination}")
@@ -419,6 +419,8 @@ def buy_custom(
             quantities_json=json.dumps(request.quantities, sort_keys=True),
         )
         destination = labeler._print(rid)
+        if store.get_approval(rid) is not None:
+            store.close_approval(rid, "approved")
     except LabelError as exc:
         current = store.get(rid)
         if current is not None and current["state"] not in ("held", "done"):

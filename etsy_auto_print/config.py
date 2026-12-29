@@ -8,6 +8,7 @@ repo root or from systemd.
 from __future__ import annotations
 
 import csv
+import os
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -91,6 +92,11 @@ class LabelConfig:
     # When Etsy is told the order shipped: see shipdate.py.
     mark_shipped: str = "next_business_day"
     mark_shipped_hour: int = 8
+    # automatic: buy on the poll (current behavior). approval: quote and
+    # wait for the owner to approve before any postage is bought.
+    purchase_mode: str = "automatic"
+    approval_link_hours: int = 24
+    approval_reminder_minutes: int = 0
 
     @property
     def parcel(self) -> dict:
@@ -133,6 +139,7 @@ class Config:
     pushover_user_key: str | None
     pushover_api_token: str | None
     dashboard_password: str | None
+    approve_base_url: str | None
     notify_on_order: bool
     optional_scopes: tuple
     # Minutes to wait after an order is placed before buying postage.
@@ -310,6 +317,28 @@ def _load_labels(raw: dict, base: Path) -> LabelConfig:
     mark_shipped_hour = section.get("mark_shipped_hour", 8)
     if not isinstance(mark_shipped_hour, int) or not 0 <= mark_shipped_hour <= 23:
         raise ConfigError("labels.mark_shipped_hour must be a whole hour, 0-23")
+    purchase_mode = str(section.get("purchase_mode", "automatic")).strip().lower()
+    if purchase_mode not in ("automatic", "approval"):
+        raise ConfigError(
+            "labels.purchase_mode must be 'automatic' or 'approval'"
+        )
+    approval_link_hours = section.get("approval_link_hours", 24)
+    if (
+        isinstance(approval_link_hours, bool)
+        or not isinstance(approval_link_hours, int)
+        or approval_link_hours < 1
+        or approval_link_hours > 168
+    ):
+        raise ConfigError("labels.approval_link_hours must be a whole number of hours, 1-168")
+    approval_reminder_minutes = section.get("approval_reminder_minutes", 0)
+    if (
+        isinstance(approval_reminder_minutes, bool)
+        or not isinstance(approval_reminder_minutes, int)
+        or approval_reminder_minutes < 0
+    ):
+        raise ConfigError(
+            "labels.approval_reminder_minutes must be a whole number of minutes, 0 or more"
+        )
     enabled = bool(section.get("enabled", False))
     token = section.get("shippo_token", "")
     ship_from = section.get("ship_from", {})
@@ -399,6 +428,9 @@ def _load_labels(raw: dict, base: Path) -> LabelConfig:
         validate_addresses=bool(section.get("validate_addresses", True)),
         mark_shipped=mark_shipped,
         mark_shipped_hour=mark_shipped_hour,
+        purchase_mode=purchase_mode,
+        approval_link_hours=approval_link_hours,
+        approval_reminder_minutes=approval_reminder_minutes,
     )
 
 
@@ -461,6 +493,8 @@ def load_config(path: str | Path | None = None) -> Config:
     poll = raw.get("poll", {})
     printer = raw.get("printer", {})
     paths = raw.get("paths", {})
+    notify = raw.get("notify", {})
+    dashboard = raw.get("dashboard", {})
 
     keystring = etsy.get("keystring", "")
     if not keystring or keystring == "your-etsy-app-keystring":
@@ -507,11 +541,22 @@ def load_config(path: str | Path | None = None) -> Config:
         tokens_path=base / paths.get("tokens", "tokens.json"),
         labels=_load_labels(raw, base),
         stock=_load_stock(raw.get("stock", {})),
-        ntfy_url=raw.get("notify", {}).get("ntfy_url") or None,
-        pushover_user_key=raw.get("notify", {}).get("pushover_user_key") or None,
-        pushover_api_token=raw.get("notify", {}).get("pushover_api_token") or None,
-        dashboard_password=raw.get("dashboard", {}).get("password") or None,
-        notify_on_order=bool(raw.get("notify", {}).get("on_order", True)),
+        ntfy_url=notify.get("ntfy_url") or None,
+        pushover_user_key=(
+            os.environ.get("PUSHOVER_USER_KEY")
+            or notify.get("pushover_user_key")
+            or None
+        ),
+        pushover_api_token=(
+            os.environ.get("PUSHOVER_API_TOKEN")
+            or notify.get("pushover_api_token")
+            or None
+        ),
+        dashboard_password=dashboard.get("password") or None,
+        approve_base_url=(
+            str(dashboard.get("approve_base_url") or "").strip().rstrip("/") or None
+        ),
+        notify_on_order=bool(notify.get("on_order", True)),
         optional_scopes=tuple(
             etsy.get("optional_scopes", DEFAULT_OPTIONAL_SCOPES)
         ),

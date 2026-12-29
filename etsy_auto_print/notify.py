@@ -45,6 +45,14 @@ class Notifier:
         if self.on_order:
             self.send(title, message)
 
+    def send_approval(self, title: str, message: str, url: str = "") -> None:
+        """Ask the owner to approve a quoted label. Never includes secrets."""
+        log.warning("NOTIFY: %s — %s", title, message)
+        if self.ntfy_url:
+            self._send_ntfy(title, message)
+        if self.pushover_user_key and self.pushover_api_token:
+            self._send_pushover(title, message, url=url, url_title="Review and approve")
+
     def send(self, title: str, message: str) -> None:
         log.warning("NOTIFY: %s — %s", title, message)
         if self.ntfy_url:
@@ -63,18 +71,25 @@ class Notifier:
         except requests.RequestException as exc:
             log.error("ntfy delivery failed: %s", exc)
 
-    def _send_pushover(self, title: str, message: str) -> None:
+    def _send_pushover(
+        self, title: str, message: str, url: str = "", url_title: str = ""
+    ) -> None:
+        payload = {
+            "token": self.pushover_api_token,
+            "user": self.pushover_user_key,
+            "title": title,
+            "message": message,
+            "priority": 1,  # high priority: bypasses phone quiet hours
+        }
+        if url:
+            payload["url"] = url
+            payload["url_title"] = url_title or "Open"
         try:
             requests.post(
                 PUSHOVER_URL,
-                data={
-                    "token": self.pushover_api_token,
-                    "user": self.pushover_user_key,
-                    "title": title,
-                    "message": message,
-                    "priority": 1,  # high priority: bypasses phone quiet hours
-                },
+                data=payload,
                 timeout=10,
             )
         except requests.RequestException as exc:
+            # Do not log the payload: it carries the Pushover secrets.
             log.error("Pushover delivery failed: %s", exc)

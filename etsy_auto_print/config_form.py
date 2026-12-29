@@ -276,6 +276,10 @@ def read_settings(raw: dict) -> dict:
         "allowed_providers": [str(p) for p in providers],
         "hold_unmapped_upgrade": bool(labels.get("hold_unmapped_upgrade", True)),
         "validate_addresses": bool(labels.get("validate_addresses", True)),
+        "purchase_mode": str(labels.get("purchase_mode", "automatic")),
+        "approval_link_hours": int(labels.get("approval_link_hours", 24) or 24),
+        "approval_reminder_minutes": int(labels.get("approval_reminder_minutes", 0) or 0),
+        "approve_base_url": str((raw.get("dashboard") or {}).get("approve_base_url") or ""),
         "mark_shipped": str(labels.get("mark_shipped", "next_business_day")),
         "mark_shipped_hour": int(labels.get("mark_shipped_hour", 8) or 0),
         "default_parcel": default_parcel_from_labels(labels if isinstance(labels, dict) else {}),
@@ -318,6 +322,17 @@ def apply_settings(text: str, form) -> str:
     file_type = _choice(_get(form, "file_type"), FILE_TYPES, _extra(labels, "file_type"), "Label format")
     backend = _choice(_get(form, "backend"), PRINTER_BACKENDS, None, "Printer")
     slip_format = _choice(_get(form, "slip_format"), SLIP_FORMATS, None, "Slip format")
+    purchase_mode = _choice(
+        _get(form, "purchase_mode") or "automatic",
+        ("automatic", "approval"),
+        None,
+        "Postage purchase",
+    )
+    link_hours = _int(_get(form, "approval_link_hours") or 24, 1, 168, "Approve link hours")
+    reminder = _int(
+        _get(form, "approval_reminder_minutes") or 0, 0, 14 * 24 * 60, "Approval reminder"
+    )
+    approve_base_url = _one_line(_get(form, "approve_base_url"), "Approve link base URL")
     mark_shipped = _choice(_get(form, "mark_shipped"), POLICIES, None, "When Etsy is told")
     hour = _int(_get(form, "mark_shipped_hour"), 0, 23, "Ship-by hour")
     interval = _int(_get(form, "interval_seconds"), 1, 86400, "Poll interval")
@@ -340,6 +355,10 @@ def apply_settings(text: str, form) -> str:
     text = set_key(text, "labels", "allowed_providers", providers)
     text = set_key(text, "labels", "hold_unmapped_upgrade", _flag(form, "hold_unmapped_upgrade"))
     text = set_key(text, "labels", "validate_addresses", _flag(form, "validate_addresses"))
+    text = set_key(text, "labels", "purchase_mode", purchase_mode)
+    text = set_key(text, "labels", "approval_link_hours", link_hours)
+    text = set_key(text, "labels", "approval_reminder_minutes", reminder)
+    text = set_key(text, "dashboard", "approve_base_url", approve_base_url or None)
     text = set_key(text, "labels", "mark_shipped", mark_shipped)
     text = set_key(text, "labels", "mark_shipped_hour", hour)
 

@@ -166,6 +166,16 @@ postage. **Reprint slip** next to it reprints the packing slip. Success and
 failure show in the banner at the top of the page, and the reprint is
 written into the order's history (`etsy-auto-print show <id>`).
 
+**Approval mode** (`labels.purchase_mode = "approval"`) stops the Pi from
+buying postage on its own. A new order is quoted, the Orders tab shows
+**Awaiting approval**, and Pushover gets the buyer, items, box, weight,
+service, and price plus a **Review and approve** link. The link opens a
+confirm page; it does not buy on the first tap. **Approve** buys and prints.
+**Reject** buys nothing. **Custom label** can still change quantities first.
+The default remains **automatic**, so nothing changes until you turn
+approval on. See [docs/APPROVAL.md](docs/APPROVAL.md) for Pushover and
+remote access.
+
 **Custom label** is for shipping a different quantity than the buyer
 ordered — for example they bought one mug and you want to send two. It
 opens a form prefilled with the order's SKUs. You can change quantities,

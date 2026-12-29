@@ -456,6 +456,16 @@ def poll_once(
     if stock_watcher and stock_watcher.due(now):
         stock_watcher.check(client, now)
 
+    if labeler and getattr(labeler.config, "purchase_mode", "automatic") == "approval":
+        from .approval import remind_pending
+        remind_pending(
+            store,
+            notifier,
+            reminder_minutes=getattr(labeler.config, "approval_reminder_minutes", 0),
+            base_url=getattr(labeler, "approve_base_url", None),
+            now=now,
+        )
+
     receipts = client.get_open_receipts()
     log.info("Poll: %d open (paid, unshipped) receipt(s)", len(receipts))
     open_ids = {r["receipt_id"] for r in receipts}
@@ -601,9 +611,26 @@ def advance_order(
         log.info("Order #%s: packing slip -> %s", rid, destination)
         moved = True
 
+    if labeler and store.get(rid)["state"] == "awaiting_approval":
+        return moved
+
     if labeler and store.get(rid)["state"] in ("slip_printed", "label_purchased"):
         try:
-            labeler.advance(receipt)
+            if (
+                store.get_label(rid) is None
+                and getattr(labeler.config, "purchase_mode", "automatic") == "approval"
+            ):
+                from .approval import prepare_approval
+                prepare_approval(
+                    receipt,
+                    store,
+                    labeler,
+                    notifier,
+                    base_url=getattr(labeler, "approve_base_url", None),
+                    link_hours=getattr(labeler.config, "approval_link_hours", 24),
+                )
+            else:
+                labeler.advance(receipt)
             moved = True
         except LabelError as exc:
             # Losing the purchase race after the other process saved a label
