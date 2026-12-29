@@ -1044,6 +1044,39 @@ def test_an_order_shows_product_weight_plus_the_box(client, app_dir):
     assert "28 product + 3 box" in text
 
 
+def test_orders_weight_uses_the_newest_purchased_label(client, app_dir):
+    """A custom label can ship a different quantity than the buyer ordered.
+    The Weight column must follow that purchase, not recompute from Etsy."""
+    from etsy_auto_print.store import Store
+
+    store = Store(app_dir / "orders.db")
+    store.register({
+        "receipt_id": 42,
+        "name": "Pat",
+        "transactions": [{"sku": "MUG-1", "quantity": 1, "title": "Mug"}],
+    })
+    store.transition(42, "slip_printed", "slip")
+    store.transition(42, "label_purchased", "bought")
+    store.transition(42, "label_printed", "printed")
+    # Original automatic label: 1 mug in the medium box.
+    store.save_label(
+        42, weight_oz=17, length_in=10, width_in=7, height_in=4,
+        carrier="USPS", tracking_number="9400OLD", is_test=True,
+    )
+    # Custom label for two mugs, still in medium: 14+14+3 = 31 oz.
+    store.save_label(
+        42, weight_oz=31, length_in=10, width_in=7, height_in=4,
+        carrier="USPS", tracking_number="9400NEW", is_test=True,
+        kind="custom",
+    )
+    store.close()
+    text = client.get("/orders").get_data(as_text=True)
+    assert "31 oz in medium" in text
+    assert "28 product + 3 box" in text
+    # The Etsy order is still one mug; that plan must not win.
+    assert "17 oz in medium" not in text
+
+
 def test_settings_form_edits_ship_from_and_keeps_the_token(client, app_dir):
     from tests.test_config_form import _settings_form
 
